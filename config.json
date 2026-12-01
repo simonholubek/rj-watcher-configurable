@@ -1,0 +1,17 @@
+{
+  "watches": [
+    {
+      "name": "Spoj 1 Relax jednotky",
+      "url": "https://regiojet.sk/reservation/fare/there?routeId=8915509987&fromStationId=372825000&toStationId=1841058002&tariffs=REGULAR",
+      "class": "relax",
+      "mode": "singles"
+    },
+    {
+      "name": "PRIKLAD vsetky volne Standard",
+      "url": "SEM VLOZTE ODKAZ ZO STRANKY VYBERU SEDADIEL",
+      "class": "standard",
+      "mode": "all",
+      "enabled": false
+    }
+  ]
+}

@@ -1,0 +1,6 @@
+{
+  "relax":    { "label": "Relax (2. tr.)",    "short": "Relax",    "key": "C1",             "overene": true },
+  "standard": { "label": "Standard (2. tr.)", "short": "Standard", "key": "C0",             "overene": false },
+  "lowcost":  { "label": "Low cost (2. tr.)", "short": "Low cost", "key": "TRAIN_LOW_COST", "overene": false },
+  "business": { "label": "Business (1. tr.)", "short": "Business", "key": "C2",             "overene": true }
+}
