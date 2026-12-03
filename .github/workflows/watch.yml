@@ -4,6 +4,11 @@ on:
   schedule:
     - cron: "7 * * * *"      # zaloha: ak by sa retaz behov prerusila, obnovi ju
   workflow_dispatch:         # rucne spustenie tlacidlom Run workflow
+    inputs:
+      chained:
+        description: "Interne: automaticke retazenie (nemenit)"
+        required: false
+        default: "false"
 
 permissions:
   contents: write            # ulozenie state.json
@@ -29,9 +34,11 @@ jobs:
       - run: pip install requests
 
       - name: Sleduj spoje (kontrola kazde 2 minuty, ~5 h 40 min)
-        run: python regiojet_watch.py --loop 20400 120
+        run: python -u regiojet_watch.py --loop 20400 120
         env:
           CONFIG_FROM_GIT: "1"
+          # "sledovanie spustene" pri starte iba pri RUCNOM spusteni (nie pri automatickom retazeni)
+          ANNOUNCE_START: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.chained != 'true' && '1' || '0' }}
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
           DISCORD_MENTION: ${{ secrets.DISCORD_MENTION }}
 
@@ -52,4 +59,11 @@ jobs:
         if: success()
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh workflow run watch.yml --repo "${{ github.repository }}"
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+        run: |
+          if ! gh workflow run watch.yml --repo "${{ github.repository }}" -f chained=true; then
+            # dalsi beh sa nepodarilo spustit (napr. workflow je vypnuty) -> sledovanie konci
+            curl -s -m 15 -H "Content-Type: application/json" -H "User-Agent: regiojet-watcher" \
+              -d '{"content":"**Sledovanie zastavené**\nĎalší beh sa nepodarilo spustiť (workflow je pravdepodobne vypnutý). Sledovanie skončilo."}' \
+              "$DISCORD_WEBHOOK_URL" || true
+          fi
