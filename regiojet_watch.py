@@ -244,13 +244,17 @@ def build_watches():
 
 
 # ------------------------------------------------------------------------ API
-def fetch(w):
+def fetch(w, class_key=None):
+    """Odpoved API, alebo None, ak je trieda vypredana (RegioJet vtedy vracia HTTP 400
+    "Sedadla jiz nejsou k dispozici")."""
     body = {
         "sections": [{"sectionId": w["route"], "fromStationId": w["frm"], "toStationId": w["to"]}],
-        "seatPreference": {"seatClass": w["class_key"], "tariffs": w["tariffs"]},
+        "seatPreference": {"seatClass": class_key or w["class_key"], "tariffs": w["tariffs"]},
     }
     r = requests.post(URL, data=json.dumps(body), headers=HEADERS, timeout=20)
     if not r.ok:
+        if r.status_code == 400 and "nejsou k dispozici" in r.text:
+            return None
         print(f"[{w['name']}] HTTP {r.status_code}: {r.text[:300]}")
         r.raise_for_status()
     return r.json()
@@ -812,12 +816,58 @@ def short(w, rel):
     return {str(c): sorted(s) for c, s in rel.items()}
 
 
+def _sold_out(w, st):
+    """Trieda je vypredana: pri novom spoji sa to oznami raz (bez pingu), stav sa nastavi na
+    "nic volne", takze prve uvolnene miesto prinesie upozornenie s pingom. Vozne spoja sa zistia
+    cez inu triedu (kvoli upozorneniu na novy vozen)."""
+    fresh = st is None or st.get("signature") != w["signature"]
+    info = None
+    for key in CLASS_SHORT:
+        if key == w["class_key"]:
+            continue
+        try:
+            data = fetch(w, key)
+        except Exception:
+            continue
+        if data:
+            info, _ = parse(data, key)
+            if info:
+                break
+    if fresh:
+        lines = [f"Trieda: {w['class_label']} · režim: {_mode_text(w)}",
+                 "Trieda je teraz pre tento spoj vypredaná (RegioJet: sedadlá už nie sú k dispozícii). "
+                 "Sledujem ďalej a ozvem sa hneď, ako sa uvoľní miesto."]
+        if info:
+            lines.insert(1, "Vozne v spoji: " + ", ".join(
+                f"{c} ({car_type(info[c]['classes'])})" for c in sorted(info, key=_car_key)))
+        notify(f"{w['name']}: sledovanie spustené", "\n".join(lines), w["link"], ping=False)
+        state = {"signature": w["signature"], "free": {}, "warned_class": False, "warned_layout": []}
+    else:
+        state = dict(st)
+        state["free"] = {}
+    print(f"[{w['name']}] trieda je vypredaná.")
+    return state, info
+
+
 def check_watch(w, st):
     """Jedna kontrola jedneho spoja. st = predchadzajuci stav (alebo None).
     Vrati (novy_stav, info_o_vozňoch alebo None)."""
     name = w["name"]
-    info, seen = parse(fetch(w), w["class_key"])
+    data = fetch(w)
+    if data is None:
+        return _sold_out(w, st)
+    info, seen = parse(data, w["class_key"])
     if not info:
+        # ziadne vozne v odpovedi (napr. trieda je vypredana alebo v spoji nie je): oznami sa raz
+        # a sleduje sa dalej; ked sa miesto objavi, pride upozornenie ako na nove volne miesto
+        if st is None or st.get("signature") != w["signature"]:
+            notify(f"{name}: sledovanie spustené",
+                   f"Trieda: {w['class_label']} · režim: {_mode_text(w)}\n"
+                   "RegioJet teraz nevracia pre tento spoj a triedu žiadne vozne ani miesta "
+                   "(trieda je pravdepodobne vypredaná alebo ju vlak nemá). Sledujem ďalej a ozvem sa, "
+                   "keď sa niečo uvoľní.", w["link"], ping=False)
+            return {"signature": w["signature"], "free": {}, "warned_class": False,
+                    "warned_layout": []}, None
         print(f"[{name}] prázdna odpoveď, stav sa nemení.")
         return st, None
     fresh = st is None or st.get("signature") != w["signature"]
@@ -850,11 +900,11 @@ def check_watch(w, st):
 
     if fresh:
         notify(f"{name}: sledovanie spustené", describe(w, rel, info, unknown, meta), w["link"], ping=False)
-        if w["mode"] != "all":
-            now = sorted(((c, s) for c, s in rel.items() if s), key=lambda x: _car_key(x[0]))
-            if now:
-                notify(f"{name}: voľné už teraz!",
-                       "; ".join(f"vozeň {c}: {_fmt(s)}" for c, s in now), w["link"], ping=True)
+        now = sorted(((c, s) for c, s in rel.items() if s), key=lambda x: _car_key(x[0]))
+        if now:
+            notify(f"{name}: voľné už teraz!",
+                   "; ".join(f"vozeň {c}: {_fmt(s) if len(s) <= 15 else str(len(s)) + ' miest'}"
+                             for c, s in now), w["link"], ping=True)
     else:
         for car, seats in sorted(rel.items(), key=lambda x: _car_key(x[0])):
             new = seats - set(old.get("free", {}).get(str(car), []))
@@ -992,6 +1042,9 @@ def discover():
     for w in watches:
         print(f"\n=== {w['name']} (trieda {w['class_label']}, kľúč {w['class_key']}) ===")
         data = fetch(w)
+        if data is None:
+            print("Trieda je pre tento spoj vypredaná (RegioJet: sedadlá už nie sú k dispozícii).")
+            continue
         info, seen = parse(data, w["class_key"])
         print("Triedy vo vozňoch:", ", ".join(sorted(seen)) or "(API ich neuviedlo)")
         try:
