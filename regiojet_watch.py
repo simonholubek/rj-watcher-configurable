@@ -28,11 +28,13 @@ Premenne prostredia:
   NTFY_TOPIC           (volitelne; zaloha cez ntfy.sh)
   INTERVAL_SECONDS     (lokalny rezim; predvolene 300)
   CONFIG_FROM_GIT=1    (config sa pred kazdou kontrolou nacita z gitu - zmeny prejdu do ~5 minut)
+  ANNOUNCE_START=0     (pri starte behu sa spoje neoznamuju; predvolene 1 = oznamia sa)
 """
 import json
 import math
 import os
 import re
+import signal
 import subprocess
 import sys
 import time
@@ -73,7 +75,7 @@ class ConfigError(Exception):
 
 
 # ---------------------------------------------------------------- upozornenia
-def notify(title, msg, url=None, ping=True):
+def notify(title, msg, url=None, ping=True, timeout=15):
     """ping=True pridá zmienku (DISCORD_MENTION); informativne spravy chodia bez nej."""
     text = (f"{DISCORD_MENTION} " if ping else "") + f"**{title}**\n{msg}"
     if url:
@@ -85,7 +87,7 @@ def notify(title, msg, url=None, ping=True):
                 DISCORD_WEBHOOK_URL,
                 json={"content": text[:1900]},
                 headers={"User-Agent": "regiojet-watcher/3.0"},
-                timeout=15,
+                timeout=timeout,
             )
             if not r.ok:
                 print("Discord chyba:", r.status_code, r.text[:200])
@@ -816,11 +818,11 @@ def short(w, rel):
     return {str(c): sorted(s) for c, s in rel.items()}
 
 
-def _sold_out(w, st):
+def _sold_out(w, st, force=False):
     """Trieda je vypredana: pri novom spoji sa to oznami raz (bez pingu), stav sa nastavi na
     "nic volne", takze prve uvolnene miesto prinesie upozornenie s pingom. Vozne spoja sa zistia
     cez inu triedu (kvoli upozorneniu na novy vozen)."""
-    fresh = st is None or st.get("signature") != w["signature"]
+    fresh = force or st is None or st.get("signature") != w["signature"]
     info = None
     for key in CLASS_SHORT:
         if key == w["class_key"]:
@@ -849,18 +851,19 @@ def _sold_out(w, st):
     return state, info
 
 
-def check_watch(w, st):
+def check_watch(w, st, force=False):
     """Jedna kontrola jedneho spoja. st = predchadzajuci stav (alebo None).
+    force=True: spoj sa berie ako novy (sprava "sledovanie spustene" + ping, ak je nieco volne).
     Vrati (novy_stav, info_o_vozňoch alebo None)."""
     name = w["name"]
     data = fetch(w)
     if data is None:
-        return _sold_out(w, st)
+        return _sold_out(w, st, force)
     info, seen = parse(data, w["class_key"])
     if not info:
         # ziadne vozne v odpovedi (napr. trieda je vypredana alebo v spoji nie je): oznami sa raz
         # a sleduje sa dalej; ked sa miesto objavi, pride upozornenie ako na nove volne miesto
-        if st is None or st.get("signature") != w["signature"]:
+        if force or st is None or st.get("signature") != w["signature"]:
             notify(f"{name}: sledovanie spustené",
                    f"Trieda: {w['class_label']} · režim: {_mode_text(w)}\n"
                    "RegioJet teraz nevracia pre tento spoj a triedu žiadne vozne ani miesta "
@@ -870,7 +873,7 @@ def check_watch(w, st):
                     "warned_layout": []}, None
         print(f"[{name}] prázdna odpoveď, stav sa nemení.")
         return st, None
-    fresh = st is None or st.get("signature") != w["signature"]
+    fresh = force or st is None or st.get("signature") != w["signature"]
     old = {} if fresh else st
     rel, unknown, meta = relevant(w, info)
     free_state = {str(c): sorted(s) for c, s in rel.items()}
@@ -933,6 +936,7 @@ def run_check(cache):
         raise ConfigError(msg or "konfiguracia sa nenacitala")
 
     wstate, rstate = load_state()
+    started = cache.setdefault("started", set())   # spoje, ktore uz boli v tomto behu oznamene
     new_w, new_r = {}, {}
     routes = {}      # kluc spoja -> {"info", "alert", "link", "names"}
     attempted = ok = 0
@@ -944,7 +948,8 @@ def run_check(cache):
         entry["names"].append(w["name"])
         entry["alert"] = entry["alert"] or w["alert_new_car"]
         try:
-            res, info = check_watch(w, old)
+            res, info = check_watch(w, old, force=cache.get("announce", False) and w["name"] not in started)
+            started.add(w["name"])
             if info:
                 entry["info"] = info
             ok += 1
@@ -991,7 +996,22 @@ def once():
 def loop(duration, interval):
     """Opakuje kontrolu kazdych `interval` sekund, spolu najviac `duration` sekund."""
     start = time.time()
-    cache, good = {}, 0
+    # pri starte behu sa kazdy spoj oznami ("sledovanie spustene" + ping, ak je nieco volne), ak
+    # ANNOUNCE_START=1 (predvolene); workflow to vypina pri automatickom retazeni behov
+    cache, good = {"announce": os.environ.get("ANNOUNCE_START", "1") == "1"}, 0
+
+    def stopped(signum, frame):
+        # rucne zrusenie behu (GitHub posle SIGINT, potom SIGTERM) alebo Ctrl+C
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        notify("Sledovanie zastavené",
+               "Beh sledovania bol zastavený (zrušený ručne alebo ho ukončil GitHub). "
+               "Ak to nebolo zámerne, spustite workflow znova cez Run workflow.",
+               ping=False, timeout=5)
+        sys.exit(130)
+
+    signal.signal(signal.SIGINT, stopped)
+    signal.signal(signal.SIGTERM, stopped)
     while True:
         try:
             attempted, ok = run_check(cache)
